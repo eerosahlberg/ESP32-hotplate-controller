@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html>
+
+<head>
+    <title>Hotplate Reflow Controller</title>
+    <meta charset="UTF-8">
+    <meta name='viewport' content='width=device-width,initial-scale=1'>
+    <link rel="stylesheet" href="/uPlot.min.css">
+    <script src="/uPlot.iife.min.js"></script>
+    <style>
+        body {
+            font-family: sans-serif;
+            padding: 20px;
+            background: #f4f7f6;
+        }
+
+        .container {
+            max-width: 800px;
+            margin: auto;
+            background: white;
+            padding: 20px;
+            border-radius: 12px;
+            box-shadow: 0 2px 10px rgba(0, 0, 0, 0.1);
+        }
+
+        #chart {
+            width: 100%;
+            margin: 1em auto;
+            background: #fff;
+            border: 1px solid #ddd;
+        }
+
+        .info {
+            font-size: 1.2em;
+            font-weight: bold;
+            margin-bottom: 20px;
+            text-align: center;
+        }
+
+        .btns {
+            text-align: center;
+            margin-bottom: 30px;
+        }
+
+        button {
+            padding: 10px 20px;
+            cursor: pointer;
+            border-radius: 5px;
+            border: none;
+            transition: 0.3s;
+        }
+
+        .start-btn {
+            background: #28a745;
+            color: white;
+        }
+
+        .stop-btn {
+            background: #dc3545;
+            color: white;
+            margin-left: 10px;
+        }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            margin-top: 10px;
+        }
+
+        th,
+        td {
+            padding: 8px;
+            border-bottom: 1px solid #ddd;
+            text-align: left;
+        }
+
+        input[type='number'] {
+            width: 80px;
+            padding: 5px;
+        }
+
+        button:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
+        }
+
+        .status-idle {
+            color: #6c757d;
+        }
+
+        .status-running {
+            color: #28a745;
+            font-weight: bold;
+        }
+    </style>
+</head>
+
+<body>
+    <div class="container">
+        <h1>Hotplate Reflow Controller</h1>
+        <div class="info">
+            Temp: <span id='temp'>--</span> °C &nbsp; | &nbsp; Setpoint: <span id='setpoint'>--</span> °C
+        </div>
+
+        <div id='chart'></div>
+        <div class="pid-values"
+            style="display: flex; justify-content: space-around; background: #eee; padding: 10px; border-radius: 8px; margin-bottom: 20px;">
+            <div><strong>Kp:</strong> <span id="valKp">-</span></div>
+            <div><strong>Ki:</strong> <span id="valKi">-</span></div>
+            <div><strong>Kd:</strong> <span id="valKd">-</span></div>
+        </div>
+        <div class="btns">
+            <button id="startBtn" class="start-btn" onclick='startReflow()'>Start Reflow</button>
+            <button id="stopBtn" class="stop-btn" onclick='stopReflow()' disabled>Stop Reflow</button>
+            <button onclick="downloadCSV()" style="background: #6c757d; color: white; margin-left: 10px;">Download
+                CSV
+            </button>
+
+            <p>Status: <span id="statusText" class="status-idle">Idle</span></p>
+        </div>
+
+        <div class="curve-edit">
+            <h3>Edit Reflow Curve</h3>
+            <form id="curveForm" onsubmit="saveCurve(event)">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Time (ms)</th>
+                            <th>Temp (°C)</th>
+                            <th>Action</th>
+                        </tr>
+                    </thead>
+                    <tbody id="curveRows"></tbody>
+                </table>
+                <br>
+                <button type="button" onclick="addRow()">+ Add Step</button>
+                <button type="submit" style="background: #007bff; color: white;">Save Curve</button>
+            </form>
+        </div>
+    </div>
+
+    <script>
+        let chart = null;
+        let curve = [];
+        let lastHistoryData = [];
+        let serverProfile = [];
+
+        const chartOptions = {
+            width: 760,
+            height: 350,
+            padding: [10, 10, 0, 10],
+            cursor: { drag: { x: false, y: false } },
+            legend: { show: true },
+            scales: {
+                x: { time: false },
+                // Keep a stable view roughly matching the reflow temperature range
+                y: {
+                    range: (u, min, max) =>
+                        [Math.floor(Math.min(min, 0) - 5), Math.ceil(Math.max(max, 250) + 5)]
+                }
+            },
+            axes: [
+                { label: 'Time (s)', values: (u, v) => v.map(x => x.toFixed(0)) },
+                { label: 'Temp (°C)', values: (u, v) => v.map(x => x.toFixed(0) + '°') }
+            ],
+            series: [
+                {},
+                { label: 'Target Profile', stroke: '#007bff', width: 2, points: { show: false } },
+                { label: 'Live Temp', stroke: '#dc3545', width: 2, points: { show: false } },
+                { label: 'Draft Curve', stroke: '#ffc107', width: 1, points: { show: false } }
+            ]
+        };
+
+        function chartWidth() {
+            const el = document.getElementById('chart');
+            return Math.max(320, Math.floor(el.clientWidth) || 760);
+        }
+
+        // uPlot needs every series to share one ascending x array; align the
+        // three datasets onto a union of their x values, using null for gaps.
+        function buildChartData(history, profile) {
+            const toPts = arr => (arr || []).map(p => [p[0] / 1000, p[1]]);
+            const profilePts = toPts(profile && profile.length ? profile : [[0, 25]]);
+            const historyPts = toPts(history);
+            const draftPts = toPts(curve);
+
+            const xset = new Set();
+            [profilePts, historyPts, draftPts].forEach(s => s.forEach(p => xset.add(p[0])));
+            const xs = Array.from(xset).sort((a, b) => a - b);
+
+            const align = pts => {
+                const m = new Map(pts);
+                return xs.map(x => (m.has(x) ? m.get(x) : null));
+            };
+            return [xs, align(profilePts), align(historyPts), align(draftPts)];
+        }
+
+        function updateChart(history, profile) {
+            // If the vendored library failed to load, skip charting
+            if (typeof uPlot === 'undefined') return;
+
+            const data = buildChartData(history, profile);
+            if (!chart) {
+                chartOptions.width = chartWidth();
+                chart = new uPlot(chartOptions, data, document.getElementById('chart'));
+            } else {
+                chart.setData(data);
+            }
+        }
+
+        window.addEventListener('resize', function () {
+            if (chart) chart.setSize({ width: chartWidth(), height: 350 });
+        });
+
+        async function fetchData() {
+            try {
+                const r = await fetch('/data');
+                const d = await r.json();
+
+                lastHistoryData = d.history || [];
+                serverProfile = d.profile || [];
+
+                // Update the text fields (0 is a valid reading, so compare explicitly)
+                document.getElementById('temp').textContent = (d.temp != null) ? d.temp.toFixed(1) : "--";
+                document.getElementById('setpoint').textContent = (d.setpoint != null) ? d.setpoint.toFixed(1) : "--";
+                document.getElementById("valKp").innerText = (d.kp != null) ? d.kp.toFixed(2) : "-";
+                document.getElementById("valKi").innerText = (d.ki != null) ? d.ki.toFixed(2) : "-";
+                document.getElementById("valKd").innerText = (d.kd != null) ? d.kd.toFixed(2) : "-";
+
+                // Update the status text and button states
+                const running = !!d.running;
+                const statusText = document.getElementById("statusText");
+                statusText.innerText = running ? "Running" : "Idle";
+                statusText.className = running ? "status-running" : "status-idle";
+                document.getElementById("startBtn").disabled = running;
+                document.getElementById("stopBtn").disabled = !running;
+
+                // Initialize the editor only once or when it is empty
+                if (curve.length === 0 && serverProfile.length > 0) {
+                    curve = JSON.parse(JSON.stringify(serverProfile));
+                    renderCurveEditor();
+                }
+
+                // IMPORTANT: Always send both datasets
+                updateChart(lastHistoryData, serverProfile);
+            } catch (e) {
+                console.error("Fetch error:", e);
+            }
+        }
+
+        function downloadCSV() {
+            // Export the history that fetchData already loaded into memory.
+            // Call fetchData() first if you need the very latest sample.
+            let csvContent = "Time (ms),Temperature (C)\r\n";
+
+            lastHistoryData.forEach(function (point) {
+                csvContent += point[0] + "," + point[1] + "\r\n";
+            });
+
+            // Blob download avoids the URL length limits of data: URIs on long runs
+            const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+            const url = URL.createObjectURL(blob);
+            const link = document.createElement("a");
+            link.setAttribute("href", url);
+            link.setAttribute("download", "reflow_log_" + Date.now() + ".csv");
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+            URL.revokeObjectURL(url);
+        }
+
+
+        async function startReflow() { await fetch('/start'); }
+        async function stopReflow() { await fetch('/stop'); }
+
+        function renderCurveEditor() {
+            const tbody = document.getElementById('curveRows');
+            tbody.innerHTML = '';
+            curve.forEach((step, i) => {
+                const row = document.createElement('tr');
+                row.innerHTML = `
+                        <td><input type='number' value='${step[0]}' onchange='updateCurvePoint(${i},0,this.value)'></td>
+                        <td><input type='number' value='${step[1]}' onchange='updateCurvePoint(${i},1,this.value)'></td>
+                        <td><button type='button' onclick='removeRow(${i})'>✕</button></td>
+                    `;
+                tbody.appendChild(row);
+            });
+        }
+
+        function updateCurvePoint(i, j, val) {
+            curve[i][j] = Number(val);
+            // Redraw with the real history and server profile so the live and target
+            // lines are not lost while editing the draft.
+            updateChart(lastHistoryData, serverProfile);
+        }
+
+        function addRow() {
+            const last = curve.length ? curve[curve.length - 1] : [0, 25];
+            curve.push([Number(last[0]) + 60000, Number(last[1])]);
+            renderCurveEditor();
+            updateChart(lastHistoryData, serverProfile);
+        }
+
+        function removeRow(i) {
+            // The firmware requires at least two profile points
+            if (curve.length > 2) {
+                curve.splice(i, 1);
+                renderCurveEditor();
+                updateChart(lastHistoryData, serverProfile);
+            } else {
+                alert("A profile needs at least 2 points.");
+            }
+        }
+
+        async function saveCurve(e) {
+            e.preventDefault();
+            // Keep the profile monotonic in time, which getSetpoint() expects
+            curve.sort((a, b) => a[0] - b[0]);
+            renderCurveEditor();
+            try {
+                const r = await fetch('/setcurve', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(curve)
+                });
+                if (r.ok) {
+                    serverProfile = JSON.parse(JSON.stringify(curve));
+                    updateChart(lastHistoryData, serverProfile);
+                    alert('Curve saved!');
+                } else {
+                    alert('Save failed: ' + r.status);
+                }
+            } catch (err) {
+                alert('Save failed!');
+            }
+        }
+
+        // Poll only while the tab is visible; refresh immediately when it returns
+        setInterval(function () { if (!document.hidden) fetchData(); }, 1000);
+        document.addEventListener('visibilitychange', function () {
+            if (!document.hidden) fetchData();
+        });
+        window.onload = fetchData;
+    </script>
+</body>
+
+</html>
